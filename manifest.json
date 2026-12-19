@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.taatzone.foothold",
+  "name": "Foothold",
+  "version": "1.0.0",
+  "author": "taatzone",
+  "license": "MIT",
+  "description": "Stays out of the bar until something new sets itself up to run by itself, the way malware survives a reboot. Says where it came from, how suspicious it is and why, and what to do, with commands to copy.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Foothold",
+    "description": "Stays out of the bar until something new sets itself up to run by itself, the way malware survives a reboot. Says where it came from, how suspicious it is and why, and what to do, with commands to copy.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
