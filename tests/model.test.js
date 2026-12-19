@@ -6,7 +6,7 @@ const assert = require("assert")
 const cp = require("child_process")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const M = new Function(source + "\nreturn { SCAN, INSPECT, RUNTIME, SECTION, RED, clean, quote, normalize, resolveLink, placeOf, patterns, programOf, commandPaths, parseScan, parseInspect, inspectArgs, build, runtimeArgs, parseRuntime, applyRuntime, parseSeen, seenJson, pending, acknowledge, lookCommands, stopCommands, evidenceCommand, historyCommand }")()
+const M = new Function(source + "\nreturn { SCAN, INSPECT, RUNTIME, SECTION, MAX_LINE, MAX_SCAN, MAX_INSPECT, MAX_RUNTIME, capped, RED, clean, quote, normalize, resolveLink, placeOf, patterns, programOf, commandPaths, parseScan, parseInspect, inspectArgs, build, runtimeArgs, parseRuntime, applyRuntime, parseSeen, seenJson, pending, acknowledge, lookCommands, stopCommands, evidenceCommand, historyCommand }")()
 
 let passed = 0
 function test(name, fn) {
@@ -83,6 +83,24 @@ test("real machine: the Omarchy shell startup files hold nothing suspicious", ()
 })
 
 // ---- The scan script itself, on a fake system with backdoors planted
+
+test("each command's output is cut to size before the plugin buffers it", () => {
+  // all three scripts end in the same two cuts
+  for (const [script, cap] of [[M.SCAN, M.MAX_SCAN], [M.INSPECT, M.MAX_INSPECT], [M.RUNTIME, M.MAX_RUNTIME]]) {
+    assert.ok(script.startsWith("{\n"), script.slice(0, 20))
+    assert.ok(script.endsWith("\n} | cut -c1-" + (M.MAX_LINE + 65) + " | head -c " + cap), script.slice(-60))
+  }
+  // a script that floods: a 20000-character line, then 50 MB of lines
+  const flood = "printf 'C\\t%s\\n' \"$(head -c 20000 /dev/zero | tr '\\0' a)\"; " +
+    "yes 'C\tunit-u\t/home/user/.config/systemd/user/x.service:1:ExecStart=/bin/true' | head -c 50000000"
+  const out = cp.execFileSync("sh", ["-c", M.capped(1000000, flood)], { maxBuffer: 64 * 1024 * 1024 }).toString()
+  assert.ok(Buffer.byteLength(out) <= 1000000, "total " + Buffer.byteLength(out))
+  const lines = out.split("\n")
+  assert.ok(lines.every(l => l.length <= M.MAX_LINE + 65), "every line cut")
+  assert.strictEqual(lines[0].length, M.MAX_LINE + 65)
+  // the cut line is longer than the parser takes, so it's dropped, not read short
+  assert.doesNotThrow(() => M.parseScan(out))
+})
 
 test("the scan script finds what's planted in a fake system", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foothold-"))

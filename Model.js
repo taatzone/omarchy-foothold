@@ -17,6 +17,14 @@
 
 var MAX_INPUT = 12000000    // characters of command output accepted
 var MAX_LINE = 4000
+// Each command's whole output is cut in the shell, before the plugin
+// buffers it: lines to MAX_LINE + 65 bytes (so the parser, which drops
+// lines over MAX_LINE + 64, skips a cut one rather than reading it short),
+// then all of it to these sizes. On the machine it was written on the
+// scan is about 0.4 MB, inspect 0.3 MB and runtime a few KB.
+var MAX_SCAN = 4000000
+var MAX_INSPECT = 8000000     // pacman -Qo comes first and is capped at 4 MB on its own
+var MAX_RUNTIME = 1000000
 var MAX_ENTRIES = 4000
 var MAX_PATHS = 6000        // paths asked about in one pacman call
 var MAX_SEEN = 200
@@ -26,13 +34,18 @@ var INTERVAL = 10           // minutes between checks
 
 // ---- The commands. They are fixed: anything variable is an argument.
 
+// A script whose whole output is cut to size before the shell hands it over.
+function capped(bytes, script) {
+  return "{\n" + script + "\n} | cut -c1-" + (MAX_LINE + 65) + " | head -c " + bytes
+}
+
 // Lists every place, with a type, size, time and link target for each
 // file, a sha256 of each, the lines in them that run something, and the
 // lines of the files that are read line by line. $1 is the home folder and
 // $2 a root prefix, both empty when run for real (the tests use a fake
 // tree). A name with a control character can't be listed safely, so only
 // its folder is reported.
-var SCAN = [
+var SCAN = capped(MAX_SCAN, [
   "H=${1:-$HOME}; R=$2",
   "P='^[[:space:]]*(Exec[A-Za-z]*|Description|Name|Hidden|X-GNOME-Autostart-enabled|Image|PodmanArgs|Environment|Unit)[[:space:]]*=|RUN[+:]?=|PROGRAM=|IMPORT\\{program\\}|LD_PRELOAD'",
   "files() { k=$1; d=$2; shift 2; [ -d \"$d\" ] || return 0",
@@ -67,12 +80,12 @@ var SCAN = [
   "lines preload \"$A\" \"$R/etc/ld.so.preload\"",
   "if [ -z \"$R\" ] && command -v crontab >/dev/null 2>&1; then printf 'P\\tcron\\tcrontab\\n'; crontab -l 2>/dev/null | head -n 2000 | cut -c1-4000 | grep -n -E \"$A\" | sed 's/^/L\\t/'; fi",
   "true"
-].join("\n")
+].join("\n"))
 
 // Who owns each path ($@), the packages that came from outside the official
 // repos, whether an SSH server is running, and the checksums the owning
 // packages recorded for the files in the folders Foothold watches.
-var INSPECT = [
+var INSPECT = capped(MAX_INSPECT, [
   "o=$(pacman -Qo -- \"$@\" 2>/dev/null | head -c 4000000)",
   "printf '%s\\n%s\\n' \"$o\" '" + SECTION + "'",
   "pacman -Qmq 2>/dev/null | head -n 5000; printf '%s\\n' '" + SECTION + "'",
@@ -82,12 +95,12 @@ var INSPECT = [
   "  m=/var/lib/pacman/local/$v/mtree; [ -r \"$m\" ] || continue",
   "  zcat -- \"$m\" 2>/dev/null | grep -E '^\\./(etc|usr/lib/systemd|usr/local/lib/systemd|usr/share/libalpm/hooks|usr/lib/udev/rules\\.d)/[^ ]* .*sha256digest=' | grep -o -E '^[^ ]+|sha256digest=[0-9a-f]{64}' | paste -d ' ' - - | head -n 20000",
   "done"
-].join("\n")
+].join("\n"))
 
 // For each unit ($@ as u:<name> or s:<name>): its state and processes, the
 // program each process runs, then the machine's sockets (ss names only the
 // user's own processes, which is enough for user units).
-var RUNTIME = [
+var RUNTIME = capped(MAX_RUNTIME, [
   "for a do n=${a#?:}; case $a in u:*) f=--user;; *) f=--system;; esac",
   "  st=$(systemctl $f show -p ActiveState --value -- \"$n\" 2>/dev/null)",
   "  cg=$(systemctl $f show -p ControlGroup --value -- \"$n\" 2>/dev/null)",
@@ -96,7 +109,7 @@ var RUNTIME = [
   "  for p in $ps; do e=$(readlink \"/proc/$p/exe\" 2>/dev/null) && printf 'E\\t%s\\t%s\\n' \"$p\" \"$e\"; done",
   "done; printf '%s\\n' '" + SECTION + "'",
   "ss -tunapH 2>/dev/null | head -n 3000"
-].join("\n")
+].join("\n"))
 
 // ---- Small helpers
 

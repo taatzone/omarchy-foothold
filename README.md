@@ -76,11 +76,13 @@ omarchy-shell io.github.taatzone.foothold check
 
 Nothing leaves your machine and nothing needs root. It checks when the shell starts, every 10 minutes, and when the card opens. On the machine it was written on, a check takes about two seconds of CPU. The commands are fixed and are in [Model.js](Model.js) (`SCAN`, `INSPECT`, `RUNTIME`). Paths and service names are passed to them as arguments, never spliced into a script:
 
-1. `find`, `sha256sum` and `grep` over the folders above, plus `crontab -l`, under `timeout 30`. Files over 1 MB aren't read, and output is capped.
+1. `find`, `sha256sum` and `grep` over the folders above, plus `crontab -l`, under `timeout 30`. Files over 1 MB aren't read.
 2. `pacman -Qo` for those files and the programs they run, `pacman -Qmq` (packages not from the official repos), `systemctl is-active sshd.service sshd.socket`, and the checksums in `/var/lib/pacman/local/*/mtree` of the packages that own them, under `timeout 30`.
 3. Only for the services it's about to show: `systemctl show` (state and cgroup), the processes in that cgroup, `readlink /proc/<pid>/exe`, and `ss -tunap`, under `timeout 15`.
 
 Copy uses `wl-copy`. The one file it writes is `~/.local/state/io.github.taatzone.foothold/seen.json` (under `$XDG_STATE_HOME` if you set it): hashes of the entries you said are yours.
+
+Each command's whole output is cut in the shell before the plugin reads it: every line to about 4 KB and the total to 4 MB (1), 8 MB (2) and 1 MB (3). On the machine it was written on they produce about 0.4 MB, 0.3 MB and a few KB.
 
 If pacman can't be asked, it says so and judges nothing, rather than calling every file unowned.
 
