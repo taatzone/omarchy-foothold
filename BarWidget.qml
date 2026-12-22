@@ -107,41 +107,76 @@ BarWidget {
 
   function readSeen() { if (!seenProcess.running) seenProcess.running = true }
 
+  // Each step goes on only once its command has both exited and closed its
+  // output, and only if it exited cleanly with its whole output (ending in
+  // Model.END): a timeout, a failed command or output cut at the cap is an
+  // error, never a partial list reported as ready.
+  property var stepOut: null
+  property var stepCode: null
+  property string step: ""
+
+  function startStep(name, proc, command) {
+    root.step = name
+    root.stepOut = null
+    root.stepCode = null
+    proc.command = command
+    proc.running = true
+  }
+
+  function stepPart(name, out, code) {
+    if (name !== root.step) return
+    if (out !== null) root.stepOut = out
+    if (code !== null) root.stepCode = code
+    if (root.stepOut === null || root.stepCode === null) return
+    var text = Model.complete(root.stepCode, root.stepOut)
+    root.step = ""
+    if (text === null) {
+      root.pendingEntries = []
+      root.status = "error"
+      return
+    }
+    if (name === "scan") scanDone(text)
+    else if (name === "inspect") inspectDone(text)
+    else runtimeDone(text)
+  }
+
   // 1. Every place, its files, their checksums and what they run.
   Process {
     id: scanProcess
-    command: ["timeout", "-k", "1", "30", "sh", "-c", Model.SCAN, "sh", "", ""]
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.scan = Model.parseScan(text)
-        inspectProcess.command = ["timeout", "-k", "1", "30", "sh", "-c", Model.INSPECT, "sh"].concat(Model.inspectArgs(root.scan))
-        inspectProcess.running = true
-      }
-    }
+    command: []
+    stdout: StdioCollector { onStreamFinished: root.stepPart("scan", text, null) }
+    onExited: (exitCode) => root.stepPart("scan", null, exitCode)
+  }
+
+  function scanDone(text) {
+    root.scan = Model.parseScan(text)
+    startStep("inspect", inspectProcess,
+      ["timeout", "-k", "1", "30", "sh", "-c", Model.INSPECT, "sh"].concat(Model.inspectArgs(root.scan)))
   }
 
   // 2. Which package each came from, and what the package said it held.
   Process {
     id: inspectProcess
     command: []
-    stdout: StdioCollector {
-      onStreamFinished: {
-        var entries = Model.build(root.scan, Model.parseInspect(text))
-        if (entries === null) {
-          root.status = "error"
-          return
-        }
-        var units = Model.runtimeArgs(entries)
-        if (units.length === 0) {
-          root.judged = entries
-          root.status = "ready"
-          return
-        }
-        root.pendingEntries = entries
-        runtimeProcess.command = ["timeout", "-k", "1", "15", "sh", "-c", Model.RUNTIME, "sh"].concat(units)
-        runtimeProcess.running = true
-      }
+    stdout: StdioCollector { onStreamFinished: root.stepPart("inspect", text, null) }
+    onExited: (exitCode) => root.stepPart("inspect", null, exitCode)
+  }
+
+  function inspectDone(text) {
+    var entries = Model.build(root.scan, Model.parseInspect(text))
+    if (entries === null) {
+      root.status = "error"
+      return
     }
+    var units = Model.runtimeArgs(entries)
+    if (units.length === 0) {
+      root.judged = entries
+      root.status = "ready"
+      return
+    }
+    root.pendingEntries = entries
+    startStep("runtime", runtimeProcess,
+      ["timeout", "-k", "1", "15", "sh", "-c", Model.RUNTIME, "sh"].concat(units))
   }
   property var pendingEntries: []
 
@@ -149,19 +184,20 @@ BarWidget {
   Process {
     id: runtimeProcess
     command: []
-    stdout: StdioCollector {
-      onStreamFinished: {
-        root.judged = Model.applyRuntime(root.pendingEntries, Model.parseRuntime(text))
-        root.pendingEntries = []
-        root.status = "ready"
-      }
-    }
+    stdout: StdioCollector { onStreamFinished: root.stepPart("runtime", text, null) }
+    onExited: (exitCode) => root.stepPart("runtime", null, exitCode)
+  }
+
+  function runtimeDone(text) {
+    root.judged = Model.applyRuntime(root.pendingEntries, Model.parseRuntime(text))
+    root.pendingEntries = []
+    root.status = "ready"
   }
 
   function refresh() {
     root.readSeen()
-    if (scanProcess.running || inspectProcess.running || runtimeProcess.running) return
-    scanProcess.running = true
+    if (root.step !== "" || scanProcess.running || inspectProcess.running || runtimeProcess.running) return
+    startStep("scan", scanProcess, ["timeout", "-k", "1", "30", "sh", "-c", Model.SCAN, "sh", "", ""])
   }
 
   Timer {
@@ -189,7 +225,10 @@ BarWidget {
     // It is passed as an argument, never spliced into the script.
     saveProcess.command = ["timeout", "-k", "1", "8", "sh", "-c",
       "d=\"${XDG_STATE_HOME:-$HOME/.local/state}/io.github.taatzone.foothold\"; " +
-      "mkdir -p -- \"$d\" && printf '%s\\n' \"$1\" > \"$d/seen.json.tmp\" && mv -f -- \"$d/seen.json.tmp\" \"$d/seen.json\"",
+      // mktemp makes a new file (O_EXCL, mode 600) with a random name, so a
+      // link planted at a known temporary path can't redirect the write.
+      "mkdir -p -- \"$d\" && t=$(mktemp -- \"$d/.seen.json.XXXXXXXX\") || exit 1; " +
+      "if printf '%s\\n' \"$1\" > \"$t\" && mv -f -T -- \"$t\" \"$d/seen.json\"; then exit 0; fi; rm -f -- \"$t\"; exit 1",
       "sh", Model.seenJson(next)]
     saveProcess.running = true
     if (root.shown.length === 0) root.popupOpen = false

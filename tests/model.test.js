@@ -6,7 +6,7 @@ const assert = require("assert")
 const cp = require("child_process")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const M = new Function(source + "\nreturn { SCAN, INSPECT, RUNTIME, SECTION, MAX_LINE, MAX_SCAN, MAX_INSPECT, MAX_RUNTIME, capped, RED, clean, quote, normalize, resolveLink, placeOf, patterns, programOf, commandPaths, parseScan, parseInspect, inspectArgs, build, runtimeArgs, parseRuntime, applyRuntime, parseSeen, seenJson, pending, acknowledge, lookCommands, stopCommands, evidenceCommand, historyCommand }")()
+const M = new Function(source + "\nreturn { SCAN, INSPECT, RUNTIME, SECTION, END, complete, MAX_LINE, MAX_SCAN, MAX_INSPECT, MAX_RUNTIME, capped, RED, clean, quote, normalize, resolveLink, placeOf, patterns, programOf, commandPaths, parseScan, parseInspect, inspectArgs, build, runtimeArgs, parseRuntime, applyRuntime, parseSeen, seenJson, pending, acknowledge, lookCommands, stopCommands, evidenceCommand, historyCommand }")()
 
 let passed = 0
 function test(name, fn) {
@@ -102,6 +102,27 @@ test("each command's output is cut to size before the plugin buffers it", () => 
   assert.doesNotThrow(() => M.parseScan(out))
 })
 
+test("only a clean exit with whole output counts as done", () => {
+  const run = (script, cap) => {
+    const r = cp.spawnSync("sh", ["-c", M.capped(cap || 1000000, script)])
+    return M.complete(r.status, r.stdout.toString())
+  }
+  assert.strictEqual(run("printf 'a\\nb\\n'"), "a\nb\n")
+  assert.strictEqual(run("true"), "")
+  // output cut at the cap loses the end line
+  assert.strictEqual(run("yes x | head -c 5000", 1000), null)
+  // a script that dies part way never prints the end line
+  assert.strictEqual(run("printf 'a\\n'; exit 3"), null)
+  // a timeout: timeout(1) exits 124
+  const t = cp.spawnSync("timeout", ["-k", "1", "1", "sh", "-c", M.capped(1000, "printf 'a\\n'; sleep 5")])
+  assert.strictEqual(t.status, 124)
+  assert.strictEqual(M.complete(t.status, t.stdout.toString()), null)
+  // and a non-zero exit with whole-looking output
+  assert.strictEqual(M.complete(1, "a\n" + M.END + "\n"), null)
+  assert.strictEqual(M.complete(0, "a\n" + M.END + "x\n"), null)
+  assert.strictEqual(M.complete(0, null), null)
+})
+
 test("the scan script finds what's planted in a fake system", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "foothold-"))
   const home = path.join(root, "home", "user")
@@ -119,7 +140,8 @@ test("the scan script finds what's planted in a fake system", () => {
   fs.symlinkSync("/dev/null", path.join(root, "etc/systemd/system/masked.service"))
   fs.writeFileSync(path.join(root, "etc/systemd/system/odd\nname.service"), "[Service]\nExecStart=/bin/true\n")
   try {
-    const out = cp.execFileSync("sh", ["-c", M.SCAN, "sh", home, root]).toString()
+    const out = M.complete(0, cp.execFileSync("sh", ["-c", M.SCAN, "sh", home, root]).toString())
+    assert.ok(out !== null, "the scan output is whole")
     const scan = M.parseScan(out)
     const sshd = root + "/usr/lib/systemd/system/sshd.service"
     const owned = {}

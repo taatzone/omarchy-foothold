@@ -35,8 +35,20 @@ var INTERVAL = 10           // minutes between checks
 // ---- The commands. They are fixed: anything variable is an argument.
 
 // A script whose whole output is cut to size before the shell hands it over.
+// It ends with END on a line of its own, so output that was cut short (by
+// the cap, a timeout or the script dying) is told apart from a whole one.
+var END = "--8<-- end --8<--"
 function capped(bytes, script) {
-  return "{\n" + script + "\n} | cut -c1-" + (MAX_LINE + 65) + " | head -c " + bytes
+  return "{\n" + script + "\nprintf '%s\\n' '" + END + "'\n} | cut -c1-" + (MAX_LINE + 65) + " | head -c " + bytes
+}
+
+// The output of a capped command without its END line, or null when the
+// command failed or its output is not whole.
+function complete(exitCode, text) {
+  if (exitCode !== 0 || typeof text !== "string") return null
+  var t = text.replace(/\n+$/, "")
+  if (t !== END && t.slice(-END.length - 1) !== "\n" + END) return null
+  return t.slice(0, t.length - END.length)
 }
 
 // Lists every place, with a type, size, time and link target for each
