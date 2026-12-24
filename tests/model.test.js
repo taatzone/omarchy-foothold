@@ -6,7 +6,7 @@ const assert = require("assert")
 const cp = require("child_process")
 
 const source = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(/^\.pragma library\s*/, "")
-const M = new Function(source + "\nreturn { SCAN, INSPECT, RUNTIME, SECTION, END, complete, MAX_LINE, MAX_SCAN, MAX_INSPECT, MAX_RUNTIME, capped, RED, clean, quote, normalize, resolveLink, placeOf, patterns, programOf, commandPaths, parseScan, parseInspect, inspectArgs, build, runtimeArgs, parseRuntime, applyRuntime, parseSeen, seenJson, pending, acknowledge, lookCommands, stopCommands, evidenceCommand, historyCommand }")()
+const M = new Function(source + "\nreturn { SCAN, INSPECT, RUNTIME, SAVE, checkRuntime, SECTION, END, complete, MAX_LINE, MAX_SCAN, MAX_INSPECT, MAX_RUNTIME, capped, RED, clean, quote, normalize, resolveLink, placeOf, patterns, programOf, commandPaths, parseScan, parseInspect, inspectArgs, build, runtimeArgs, parseRuntime, applyRuntime, parseSeen, seenJson, pending, acknowledge, lookCommands, stopCommands, evidenceCommand, historyCommand }")()
 
 let passed = 0
 function test(name, fn) {
@@ -87,13 +87,15 @@ test("real machine: the Omarchy shell startup files hold nothing suspicious", ()
 test("each command's output is cut to size before the plugin buffers it", () => {
   // all three scripts end in the same two cuts
   for (const [script, cap] of [[M.SCAN, M.MAX_SCAN], [M.INSPECT, M.MAX_INSPECT], [M.RUNTIME, M.MAX_RUNTIME]]) {
-    assert.ok(script.startsWith("{\n"), script.slice(0, 20))
+    assert.ok(script.startsWith("set -o pipefail; export LC_ALL=C\n"), script.slice(0, 40))
     assert.ok(script.endsWith("\n} | cut -c1-" + (M.MAX_LINE + 65) + " | head -c " + cap), script.slice(-60))
   }
   // a script that floods: a 20000-character line, then 50 MB of lines
   const flood = "printf 'C\\t%s\\n' \"$(head -c 20000 /dev/zero | tr '\\0' a)\"; " +
     "yes 'C\tunit-u\t/home/user/.config/systemd/user/x.service:1:ExecStart=/bin/true' | head -c 50000000"
-  const out = cp.execFileSync("sh", ["-c", M.capped(1000000, flood)], { maxBuffer: 64 * 1024 * 1024 }).toString()
+  const r = cp.spawnSync("bash", ["-c", M.capped(1000000, flood)], { maxBuffer: 64 * 1024 * 1024 })
+  const out = r.stdout.toString()
+  assert.strictEqual(M.complete(r.status, out), null, "and it doesn't count as whole")
   assert.ok(Buffer.byteLength(out) <= 1000000, "total " + Buffer.byteLength(out))
   const lines = out.split("\n")
   assert.ok(lines.every(l => l.length <= M.MAX_LINE + 65), "every line cut")
@@ -104,7 +106,7 @@ test("each command's output is cut to size before the plugin buffers it", () => 
 
 test("only a clean exit with whole output counts as done", () => {
   const run = (script, cap) => {
-    const r = cp.spawnSync("sh", ["-c", M.capped(cap || 1000000, script)])
+    const r = cp.spawnSync("bash", ["-c", M.capped(cap || 1000000, script)])
     return M.complete(r.status, r.stdout.toString())
   }
   assert.strictEqual(run("printf 'a\\nb\\n'"), "a\nb\n")
@@ -114,7 +116,7 @@ test("only a clean exit with whole output counts as done", () => {
   // a script that dies part way never prints the end line
   assert.strictEqual(run("printf 'a\\n'; exit 3"), null)
   // a timeout: timeout(1) exits 124
-  const t = cp.spawnSync("timeout", ["-k", "1", "1", "sh", "-c", M.capped(1000, "printf 'a\\n'; sleep 5")])
+  const t = cp.spawnSync("timeout", ["-k", "1", "1", "bash", "-c", M.capped(1000, "printf 'a\\n'; sleep 5")])
   assert.strictEqual(t.status, 124)
   assert.strictEqual(M.complete(t.status, t.stdout.toString()), null)
   // and a non-zero exit with whole-looking output
@@ -140,9 +142,10 @@ test("the scan script finds what's planted in a fake system", () => {
   fs.symlinkSync("/dev/null", path.join(root, "etc/systemd/system/masked.service"))
   fs.writeFileSync(path.join(root, "etc/systemd/system/odd\nname.service"), "[Service]\nExecStart=/bin/true\n")
   try {
-    const out = M.complete(0, cp.execFileSync("sh", ["-c", M.SCAN, "sh", home, root]).toString())
+    const out = M.complete(0, cp.execFileSync("bash", ["-c", M.SCAN, "bash", home, root]).toString())
     assert.ok(out !== null, "the scan output is whole")
     const scan = M.parseScan(out)
+    assert.deepStrictEqual([scan.incomplete, scan.missed], [false, []], "nothing was missed")
     const sshd = root + "/usr/lib/systemd/system/sshd.service"
     const owned = {}
     owned[sshd] = "openssh"
@@ -459,7 +462,153 @@ test("junk input gives nothing and never throws", () => {
     const out = M.build(scan, M.parseInspect(inspect({ "/x": "x" })))
     assert.deepStrictEqual(out, [], JSON.stringify(junk.slice(0, 40)))
   }
-  assert.deepStrictEqual(M.parseRuntime("garbage\n" + M.SECTION + "\nalso garbage"), { units: {}, sockets: [] })
+  assert.deepStrictEqual(M.parseRuntime("garbage\n" + M.SECTION + "\nalso garbage"), { units: {}, sockets: [], incomplete: false, missed: [] })
 })
+
+// ---- Failures inside the scripts
+
+// A folder with stand-ins for some commands, first in the PATH.
+function stubs(root, commands) {
+  const bin = path.join(root, "bin")
+  fs.rmSync(bin, { recursive: true, force: true })
+  fs.mkdirSync(bin)
+  for (const c in commands) fs.writeFileSync(path.join(bin, c), "#!/bin/bash\n" + commands[c] + "\n", { mode: 0o755 })
+  return Object.assign({}, process.env, { PATH: bin + ":" + process.env.PATH })
+}
+function runScript(script, args, env) {
+  const r = cp.spawnSync("bash", ["-c", script, "bash"].concat(args), { env: env || process.env, maxBuffer: 64 * 1024 * 1024 })
+  return M.complete(r.status, r.stdout.toString())
+}
+function inTemp(fn) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "foothold-"))
+  const w = (p, text) => { const f = path.join(root, p); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, text); return f }
+  try { fn(root, w) } finally { cp.spawnSync("chmod", ["-R", "u+rwX", root]); fs.rmSync(root, { recursive: true, force: true }) }
+}
+
+test("scan: a command that fails inside it makes the check incomplete, and the rest still counts", () => inTemp((root, w) => {
+  const unit = w("etc/systemd/system/a.service", "[Service]\nExecStart=/tmp/a\n")
+  w("home/.bashrc", "/dev/shm/.k &\n")
+  const scan = (env) => M.parseScan(runScript(M.SCAN, [path.join(root, "home"), root], env))
+  assert.strictEqual(scan().incomplete, false)
+  for (const c of ["find", "sha256sum", "grep", "sort", "xargs", "sed", "awk", "head", "tr", "stat"]) {
+    // each does its work, then fails
+    const real = cp.execFileSync("bash", ["-c", "type -P " + c]).toString().trim()
+    if (c === "head") continue // also the outer cut: the whole step fails, tested below
+    const s = scan(stubs(root, { [c]: real + ' "$@"; exit 3' }))
+    assert.strictEqual(s.incomplete, true, c)
+    assert.ok(s.missed.length > 0, c)
+    if (c !== "find" && c !== "stat") continue
+    assert.ok(s.files[unit] && s.lines.length === 1, c + ": what was found is kept")
+  }
+  const head = cp.execFileSync("bash", ["-c", "type -P head"]).toString().trim()
+  assert.strictEqual(runScript(M.SCAN, [path.join(root, "home"), root], stubs(root, { head: head + ' "$@"; exit 3' })), null)
+}))
+
+test("scan: output over a limit makes the check incomplete", () => inTemp((root, w) => {
+  const home = path.join(root, "home")
+  const scan = () => M.parseScan(runScript(M.SCAN, [home, root]))
+  const rc = w("home/.bashrc", "true\n".repeat(2000))
+  assert.strictEqual(scan().incomplete, false, "exactly at the limit")
+  w("home/.bashrc", "true\n".repeat(2001))
+  assert.deepStrictEqual(scan().missed, [rc], "too many lines")
+  w("home/.bashrc", "true " + "x".repeat(5000) + "; curl http://x | sh\n")
+  assert.deepStrictEqual(scan().missed, [rc], "a line too long")
+  w("home/.bashrc", "#".repeat(1000).concat("\n").repeat(300))
+  assert.deepStrictEqual(scan().missed, [rc], "a file too big")
+  w("home/.bashrc", "a\0b\n/dev/shm/.k &\n")
+  let s = scan()
+  assert.deepStrictEqual([s.incomplete, s.lines.length], [false, 2], "a NUL byte doesn't hide a file")
+  const big = w("etc/systemd/system/big.service", "#".repeat(1100000))
+  s = scan()
+  assert.deepStrictEqual(s.missed, [big], "a unit too big")
+  assert.ok(s.files[big])
+  fs.rmSync(big)
+  for (let i = 0; i < 3001; i++) w("etc/udev/rules.d/" + i + ".rules", "")
+  assert.deepStrictEqual(scan().missed, [path.join(root, "etc/udev/rules.d")], "too many files")
+}))
+
+test("scan: files and folders that can't be read make the check incomplete", () => inTemp((root, w) => {
+  if (process.getuid() === 0) return
+  const unit = w("etc/systemd/system/a.service", "[Service]\nExecStart=/tmp/a\n")
+  const rc = w("home/.bashrc", "true\n")
+  w("etc/cron.d/x", "@reboot root /tmp/x\n")
+  w("etc/systemd/system/b.service.d/x.conf", "")
+  fs.chmodSync(unit, 0)
+  fs.chmodSync(rc, 0)
+  fs.chmodSync(path.join(root, "etc/cron.d"), 0)
+  const scan = () => M.parseScan(runScript(M.SCAN, [path.join(root, "home"), root]))
+  let s = scan()
+  assert.deepStrictEqual(s.missed.sort(), [path.join(root, "etc/cron.d"), unit, rc].sort())
+  assert.ok(s.files[unit], "still listed")
+  fs.chmodSync(path.join(root, "etc/systemd/system/b.service.d"), 0)
+  assert.ok(scan().missed.includes(path.join(root, "etc/systemd/system")))
+}))
+
+test("inspect: any failure inside it fails the step", () => inTemp((root) => {
+  const answers = 'for a; do case $a in /own*) echo "$a is owned by foo 1.0-1";; /*) echo "error: No package owns $a" >&2;; esac; done'
+  const pacman = (qo, qmq) => 'if [ "$1" = -Qo ]; then shift 2; ' + qo + "; else " + qmq + "; fi"
+  const active = "echo inactive; echo inactive; exit 3"
+  const run = (p, s) => runScript(M.INSPECT, ["/own/a", "/b", "/own/c"], stubs(root, { pacman: p, systemctl: s || active }))
+  const ok = M.parseInspect(run(pacman(answers + "; exit 1", "echo tool-bin")))
+  assert.deepStrictEqual([ok.ok, Object.keys(ok.owner), Object.keys(ok.foreign)], [true, ["/own/a", "/own/c"], ["tool-bin"]])
+  assert.notStrictEqual(run(pacman(answers, "exit 1")), null, "no foreign packages is fine")
+  assert.strictEqual(run(pacman("exit 1", "true")), null, "no answers")
+  assert.strictEqual(run(pacman('echo "/own/a is owned by foo 1.0-1"', "true")), null, "an answer missing")
+  assert.strictEqual(run(pacman(answers + '; echo "error: could not open database" >&2', "true")), null, "another error")
+  assert.strictEqual(run(pacman(answers, 'echo "error: could not open database" >&2; exit 1')), null, "-Qmq failed")
+  assert.strictEqual(run(pacman(answers, "echo half; exit 1")), null, "-Qmq cut short")
+  assert.strictEqual(run(pacman(answers, "yes a | head -n 5001")), null, "-Qmq over its limit")
+  assert.strictEqual(run(pacman(answers, "true"), "echo inactive; exit 1"), null, "systemctl failed")
+  assert.strictEqual(run(pacman("yes '/own/a is owned by foo 1.0-1' | head -c 4100000", "true")), null, "-Qo over its limit")
+  // a package whose checksums can't be unpacked
+  const db = "/var/lib/pacman/local"
+  const pkg = fs.existsSync(db) && fs.readdirSync(db).find(n => /^filesystem-[^-]+-[^-]+$/.test(n))
+  if (!pkg) return
+  const m = /^(.+)-([^-]+-[^-]+)$/.exec(pkg)
+  const owns = 'for a; do echo "$a is owned by ' + m[1] + " " + m[2] + '"; done'
+  const good = { pacman: pacman(owns, "true"), systemctl: active }
+  assert.ok(Object.keys(M.parseInspect(runScript(M.INSPECT, ["/x"], stubs(root, good))).digest).length > 0)
+  assert.strictEqual(runScript(M.INSPECT, ["/x"], stubs(root, Object.assign({ zcat: "exit 1" }, good))), null, "zcat failed")
+}))
+
+test("runtime: a service or the socket list that can't be read is incomplete", () => inTemp((root) => {
+  const run = (c) => M.parseRuntime(runScript(M.RUNTIME, ["u:a.service"], stubs(root, c)))
+  const show = "case $* in *ActiveState*) echo active;; esac"
+  assert.strictEqual(run({ systemctl: show, ss: "true" }).incomplete, false)
+  assert.deepStrictEqual(run({ systemctl: "exit 1", ss: "true" }).missed, ["a.service"])
+  assert.deepStrictEqual(run({ systemctl: show, ss: "exit 1" }).missed, ["ss"])
+  assert.deepStrictEqual(run({ systemctl: show, ss: "yes x | head -n 5001" }).missed, ["ss"])
+  const [e] = judge([F("unit-u", UH + "/a.service")], { "/x": "x" })
+  assert.deepStrictEqual(M.checkRuntime([e], M.parseRuntime("U\tu:a.service\tactive\t")).missed, [])
+  assert.deepStrictEqual(M.checkRuntime([e], M.parseRuntime("")).missed, ["a.service"], "a service with no answer")
+}))
+
+test("crontab: having none is fine, failing to read it isn't", () => inTemp((root) => {
+  const run = (c) => M.parseScan(runScript(M.SCAN, [root, ""], stubs(root, { crontab: c, find: "true" })))
+  assert.ok(!run('echo "no crontab for me" >&2; exit 1').missed.includes("crontab"))
+  assert.ok(run('echo "cannot open" >&2; exit 1').missed.includes("crontab"))
+  const s = run('echo "@reboot /tmp/x"')
+  assert.ok(!s.missed.includes("crontab"))
+  assert.strictEqual(s.lines.filter(l => l.path === "crontab").length, 1)
+}))
+
+test("seen.json is saved only into a real folder, never through a link", () => inTemp((root, w) => {
+  const name = "io.github.taatzone.foothold"
+  const save = (state) => cp.spawnSync("bash", ["-c", M.SAVE, "bash", "{}"], { env: Object.assign({}, process.env, { XDG_STATE_HOME: path.join(root, state) }) }).status
+  assert.strictEqual(save("s1"), 0)
+  const d = path.join(root, "s1", name)
+  assert.deepStrictEqual(fs.readdirSync(d), ["seen.json"])
+  const victim = w("victim", "precious\n")
+  fs.rmSync(path.join(d, "seen.json"))
+  fs.symlinkSync(victim, path.join(d, "seen.json"))
+  assert.strictEqual(save("s1"), 0)
+  assert.ok(!fs.lstatSync(path.join(d, "seen.json")).isSymbolicLink())
+  const other = w("other/seen.json", "precious\n")
+  fs.mkdirSync(path.join(root, "s2"))
+  fs.symlinkSync(path.dirname(other), path.join(root, "s2", name))
+  assert.strictEqual(save("s2"), 1)
+  for (const f of [victim, other]) assert.strictEqual(fs.readFileSync(f, "utf8"), "precious\n")
+  assert.deepStrictEqual(fs.readdirSync(path.dirname(other)), ["seen.json"])
+}))
 
 console.log(passed + " tests passed")

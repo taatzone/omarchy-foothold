@@ -34,12 +34,29 @@ var INTERVAL = 10           // minutes between checks
 
 // ---- The commands. They are fixed: anything variable is an argument.
 
-// A script whose whole output is cut to size before the shell hands it over.
-// It ends with END on a line of its own, so output that was cut short (by
-// the cap, a timeout or the script dying) is told apart from a whole one.
+// A script (for bash) whose whole output is cut to size before the shell
+// hands it over. It ends with END on a line of its own, so output that was
+// cut short (by the cap, a timeout or the script dying) is told apart from a
+// whole one. Inside it, a command that fails or whose output is too long
+// must never pass unnoticed, so every pipeline ends in `|| bad <what>` (the
+// rest still counts, and the card says the check is incomplete) or in
+// `|| exit 1` (nothing can be judged without it):
+//   pipefail    a pipeline fails when any command in it fails
+//   cap N       passes on N lines of up to MAX_LINE bytes, and fails if
+//               there was more
+//   match ...   grep, for which finding nothing is not a failure
+//   bad WHAT    adds a "!" row naming what couldn't be read whole
+// LC_ALL=C reads names and lines as bytes, so none is skipped for its
+// encoding, and gives the messages checked below in English.
 var END = "--8<-- end --8<--"
+var HELPERS = [
+  "set -o pipefail; export LC_ALL=C",
+  "cap() { awk -v n=\"$1\" 'NR > n { x = 1; exit } length($0) > " + MAX_LINE + " { $0 = substr($0, 1, " + MAX_LINE + "); x = 1 } { print } END { if (x) exit 9 }'; }",
+  "match() { grep \"$@\" || [ $? -eq 1 ]; }",
+  "bad() { printf '!\\t%s\\n' \"$1\"; }"
+].join("\n")
 function capped(bytes, script) {
-  return "{\n" + script + "\nprintf '%s\\n' '" + END + "'\n} | cut -c1-" + (MAX_LINE + 65) + " | head -c " + bytes
+  return HELPERS + "\n{\n" + script + "\nprintf '%s\\n' '" + END + "'\n} | cut -c1-" + (MAX_LINE + 65) + " | head -c " + bytes
 }
 
 // The output of a capped command without its END line, or null when the
@@ -56,15 +73,20 @@ function complete(exitCode, text) {
 // lines of the files that are read line by line. $1 is the home folder and
 // $2 a root prefix, both empty when run for real (the tests use a fake
 // tree). A name with a control character can't be listed safely, so only
-// its folder is reported.
+// its folder is reported. Files that can't be read, or are too big to, are
+// still listed, and get a "!" row too (except a big generator: those are
+// programs, not text).
 var SCAN = capped(MAX_SCAN, [
   "H=${1:-$HOME}; R=$2",
   "P='^[[:space:]]*(Exec[A-Za-z]*|Description|Name|Hidden|X-GNOME-Autostart-enabled|Image|PodmanArgs|Environment|Unit)[[:space:]]*=|RUN[+:]?=|PROGRAM=|IMPORT\\{program\\}|LD_PRELOAD'",
-  "files() { k=$1; d=$2; shift 2; [ -d \"$d\" ] || return 0",
-  "  find \"$d\" -mindepth 1 -maxdepth 2 \\( -name '*[[:cntrl:]]*' -o -lname '*[[:cntrl:]]*' \\) -printf \"X\\t$k\\t%h\\n\" 2>/dev/null | head -n 20",
-  "  find \"$d\" -mindepth 1 -maxdepth 2 ! -name '*[[:cntrl:]]*' ! -lname '*[[:cntrl:]]*' \\( \"$@\" \\) \\( -type f -o -type l \\) -printf \"F\\t$k\\t%y\\t%s\\t%T@\\t%p\\t%l\\n\" 2>/dev/null | head -n 3000",
-  "  find \"$d\" -mindepth 1 -maxdepth 2 ! -name '*[[:cntrl:]]*' ! -lname '*[[:cntrl:]]*' \\( \"$@\" \\) \\( -type f -o -type l \\) -exec sha256sum -- {} + 2>/dev/null | head -n 3000 | sed 's/^/H\\t/'",
-  "  find \"$d\" -mindepth 1 -maxdepth 2 ! -name '*[[:cntrl:]]*' ! -lname '*[[:cntrl:]]*' \\( \"$@\" \\) \\( -type f -o -type l \\) -size -1024k -exec grep -H -n -I -E \"$P\" -- {} + 2>/dev/null | head -n 20000 | cut -c1-4000 | sed 's/^/C\\t/'",
+  "pick() { find \"$d\" -mindepth 1 -maxdepth 2 ! -name '*[[:cntrl:]]*' ! -lname '*[[:cntrl:]]*' \\( \"${N[@]}\" \\) \\( -type f -o -type l \\) \"$@\" 2>/dev/null; }",
+  "files() { k=$1; d=$2; shift 2; N=(\"$@\"); [ -d \"$d\" ] || return 0",
+  "  find \"$d\" -mindepth 1 -maxdepth 2 \\( -name '*[[:cntrl:]]*' -o -lname '*[[:cntrl:]]*' \\) -printf \"X\\t$k\\t%h\\n\" 2>/dev/null | sort -u | cap 20 || bad \"$d\"",
+  "  pick -printf \"F\\t$k\\t%y\\t%s\\t%T@\\t%p\\t%l\\n\" | cap 3000 || bad \"$d\"",
+  "  pick -xtype f ! -readable -printf '!\\t%p\\n' | cap 20 || bad \"$d\"",
+  "  [ \"$k\" = generator ] || pick -type f -size +1023k -printf '!\\t%p\\n' | cap 20 || bad \"$d\"",
+  "  pick -xtype f -readable -print0 | xargs -0 -r sha256sum -- 2>/dev/null | cap 3000 | sed 's/^/H\\t/' || bad \"$d\"",
+  "  pick -xtype f -readable -size -1024k -print0 | xargs -0 -r bash -c 'grep -H -n -I -E -e \"$0\" -- \"$@\"; [ $? -le 1 ]' \"$P\" 2>/dev/null | cap 20000 | sed 's/^/C\\t/' || bad \"$d\"",
   "}",
   "for d in \"$R/etc/systemd/system\" \"$R/usr/lib/systemd/system\" \"$R/usr/local/lib/systemd/system\"; do files unit-s \"$d\" -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf'; done",
   "for d in \"$R/etc/systemd/user\" \"$R/usr/lib/systemd/user\" \"$R/usr/local/lib/systemd/user\" \"$H/.config/systemd/user\" \"$H/.local/share/systemd/user\"; do files unit-u \"$d\" -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf'; done",
@@ -74,13 +96,19 @@ var SCAN = capped(MAX_SCAN, [
   "for d in \"$R/etc/pacman.d/hooks\" \"$R/usr/share/libalpm/hooks\"; do files hook \"$d\" -name '*.hook'; done",
   "for d in \"$R/etc/udev/rules.d\" \"$R/usr/lib/udev/rules.d\"; do files udev \"$d\" -name '*.rules'; done",
   "for d in \"$R/etc/systemd/system-generators\" \"$R/usr/lib/systemd/system-generators\" \"$R/usr/local/lib/systemd/system-generators\" \"$R/etc/systemd/user-generators\" \"$R/usr/lib/systemd/user-generators\"; do files generator \"$d\" -name '*'; done",
-  "files profile \"$R/etc/profile.d\" -name '*.sh' -o -name '*.zsh' -o -name '*.fish'",
-  // Files read line by line: a header for each, then its lines.
+  "files profile \"$R/etc/profile.d\" -name '*.sh' -o -name '*.zsh' -o -name '*.fish'",,
+  // Files read line by line: a header for each, then its lines. NUL bytes
+  // are dropped, so one planted in a file doesn't make grep skip it.
+  "for d in \"$H/.config/fish/conf.d\" \"$H/.config/environment.d\" \"$H/.config/hypr\" \"$H/.config/hypr\"/*/ \"$H/.ssh\" \"$R/etc/cron.d\"; do",
+  "  [ ! -d \"$d\" ] || { [ -r \"$d\" ] && [ -x \"$d\" ]; } || bad \"${d%/}\"",
+  "done",
   "lines() { k=$1; p=$2; shift 2; for f in \"$@\"; do",
-  "  case $f in *[[:cntrl:]]*) continue;; esac",
-  "  [ -f \"$f\" ] && [ -r \"$f\" ] || continue",
+  "  [ -f \"$f\" ] || continue",
+  "  case $f in *[[:cntrl:]]*) bad \"${f%/*}\"; continue;; esac",
+  "  [ -r \"$f\" ] || { bad \"$f\"; continue; }",
   "  printf 'P\\t%s\\t%s\\n' \"$k\" \"$f\"",
-  "  head -c 262144 -- \"$f\" | grep -n -I -E -e \"$p\" 2>/dev/null | head -n 2000 | cut -c1-4000 | sed 's/^/L\\t/'",
+  "  n=$(stat -L -c %s -- \"$f\" 2>/dev/null) && [ \"$n\" -le 262144 ] || bad \"$f\"",
+  "  head -c 262144 -- \"$f\" 2>/dev/null | tr -d '\\000' | match -n -a -E -e \"$p\" | cap 2000 | sed 's/^/L\\t/' || bad \"$f\"",
   "done; }",
   "A='[^[:space:]]'",
   "lines rc \"$A\" \"$H/.bashrc\" \"$H/.bash_profile\" \"$H/.bash_login\" \"$H/.profile\" \"$H/.zshrc\" \"$H/.zprofile\" \"$H/.zshenv\" \"$H/.zlogin\" \"$H/.xprofile\" \"$H/.config/fish/config.fish\" \"$H\"/.config/fish/conf.d/*.fish \"$H\"/.config/environment.d/*.conf",
@@ -89,39 +117,68 @@ var SCAN = capped(MAX_SCAN, [
   "lines sshkey \"$A\" \"$H/.ssh/authorized_keys\" \"$H/.ssh/authorized_keys2\"",
   "lines sshrc \"$A\" \"$H/.ssh/rc\"",
   "lines cron \"$A\" \"$R/etc/crontab\" \"$R\"/etc/cron.d/*",
-  "lines preload \"$A\" \"$R/etc/ld.so.preload\"",
-  "if [ -z \"$R\" ] && command -v crontab >/dev/null 2>&1; then printf 'P\\tcron\\tcrontab\\n'; crontab -l 2>/dev/null | head -n 2000 | cut -c1-4000 | grep -n -E \"$A\" | sed 's/^/L\\t/'; fi",
-  "true"
+  "lines preload \"$A\" \"$R/etc/ld.so.preload\"",,
+  // Having no crontab is the one failure of crontab -l that is fine.
+  "if [ -z \"$R\" ] && command -v crontab >/dev/null 2>&1; then",
+  "  if c=$(crontab -l 2>/dev/null); then printf 'P\\tcron\\tcrontab\\n'; printf '%s\\n' \"$c\" | match -n -a -E -e \"$A\" | cap 2000 | sed 's/^/L\\t/' || bad crontab",
+  "  else case $(crontab -l 2>&1) in *'no crontab for'*) ;; *) bad crontab;; esac; fi",
+  "fi"
 ].join("\n"))
 
 // Who owns each path ($@), the packages that came from outside the official
 // repos, whether an SSH server is running, and the checksums the owning
-// packages recorded for the files in the folders Foothold watches.
+// packages recorded for the files in the folders Foothold watches. Any
+// failure in here ends it: with half the owners, files would look unowned.
+// pacman's own exit code can't tell (-Qo exits with the number of unowned
+// paths, -Qmq with 1 when there are none), so its answers are counted: one
+// for each path, and no other error.
 var INSPECT = capped(MAX_INSPECT, [
-  "o=$(pacman -Qo -- \"$@\" 2>/dev/null | head -c 4000000)",
+  "o=$(stdbuf -oL pacman -Qo -- \"$@\" 2>&1 | head -c 4000000)",
+  "[ ${#o} -lt 3999000 ] || exit 1",
+  "printf '%s\\n' \"$o\" | awk -v n=$# '/^\\/.* is owned by / || /^error: No package owns / { c++; next } /^error:/ { x = 1 } END { exit (x || c < n) ? 1 : 0 }' || exit 1",
   "printf '%s\\n%s\\n' \"$o\" '" + SECTION + "'",
-  "pacman -Qmq 2>/dev/null | head -n 5000; printf '%s\\n' '" + SECTION + "'",
-  "systemctl is-active sshd.service sshd.socket 2>/dev/null; printf '%s\\n' '" + SECTION + "'",
-  "printf '%s\\n' \"$o\" | sed -n 's/^.* is owned by \\([^ ]*\\) \\([^ ]*\\)$/\\1-\\2/p' | sort -u | head -n 400 | while read -r v; do",
+  "m=$(pacman -Qmq 2>/dev/null); s=$?",
+  "[ $s -eq 0 ] || { [ $s -eq 1 ] && [ -z \"$m\" ] && [ -z \"$(pacman -Qmq 2>&1)\" ]; } || exit 1",
+  "printf '%s\\n' \"$m\" | cap 5000 || exit 1; printf '%s\\n' '" + SECTION + "'",
+  "a=$(systemctl is-active sshd.service sshd.socket 2>/dev/null)",
+  "[ \"$(printf '%s\\n' \"$a\" | match -c .)\" -eq 2 ] || exit 1; printf '%s\\n%s\\n' \"$a\" '" + SECTION + "'",
+  "printf '%s\\n' \"$o\" | sed -n 's/^.* is owned by \\([^ ]*\\) \\([^ ]*\\)$/\\1-\\2/p' | sort -u | cap 2000 | while read -r v; do",
   "  case $v in ''|*[!A-Za-z0-9@._+:-]*) continue;; esac",
-  "  m=/var/lib/pacman/local/$v/mtree; [ -r \"$m\" ] || continue",
-  "  zcat -- \"$m\" 2>/dev/null | grep -E '^\\./(etc|usr/lib/systemd|usr/local/lib/systemd|usr/share/libalpm/hooks|usr/lib/udev/rules\\.d)/[^ ]* .*sha256digest=' | grep -o -E '^[^ ]+|sha256digest=[0-9a-f]{64}' | paste -d ' ' - - | head -n 20000",
-  "done"
+  "  m=/var/lib/pacman/local/$v/mtree; [ -e \"$m\" ] || continue",
+  "  zcat -- \"$m\" 2>/dev/null | match -E '^\\./(etc|usr/lib/systemd|usr/local/lib/systemd|usr/share/libalpm/hooks|usr/lib/udev/rules\\.d)/[^ ]* .*sha256digest=' | match -o -E '^[^ ]+|sha256digest=[0-9a-f]{64}' | paste -d ' ' - - | cap 20000 || exit 1",
+  "done || exit 1"
 ].join("\n"))
 
 // For each unit ($@ as u:<name> or s:<name>): its state and processes, the
-// program each process runs, then the machine's sockets (ss names only the
-// user's own processes, which is enough for user units).
+// program each process runs (which only the user's own processes show),
+// then the machine's sockets (ss names only the user's own processes, which
+// is enough for user units).
+var MAX_PIDS = 400
 var RUNTIME = capped(MAX_RUNTIME, [
   "for a do n=${a#?:}; case $a in u:*) f=--user;; *) f=--system;; esac",
-  "  st=$(systemctl $f show -p ActiveState --value -- \"$n\" 2>/dev/null)",
-  "  cg=$(systemctl $f show -p ControlGroup --value -- \"$n\" 2>/dev/null)",
-  "  ps=''; case $cg in /*) [ -r \"/sys/fs/cgroup$cg/cgroup.procs\" ] && ps=$(find \"/sys/fs/cgroup$cg\" -maxdepth 4 -name cgroup.procs -exec cat -- {} + 2>/dev/null | head -n 40 | tr '\\n' ' ');; esac",
+  "  st=$(systemctl $f show -p ActiveState --value -- \"$n\" 2>/dev/null) && [ -n \"$st\" ] || bad \"$n\"",
+  "  cg=$(systemctl $f show -p ControlGroup --value -- \"$n\" 2>/dev/null) || bad \"$n\"",
+  "  ps=''; case $cg in /*) g=/sys/fs/cgroup$cg",
+  "    if [ -d \"$g\" ]; then ps=$(find \"$g\" -maxdepth 4 -name cgroup.procs -exec cat -- {} + 2>/dev/null | cap " + MAX_PIDS + " | tr '\\n' ' ') || [ ! -d \"$g\" ] || bad \"$n\"; fi;; esac",
   "  printf 'U\\t%s\\t%s\\t%s\\n' \"$a\" \"$st\" \"$ps\"",
   "  for p in $ps; do e=$(readlink \"/proc/$p/exe\" 2>/dev/null) && printf 'E\\t%s\\t%s\\n' \"$p\" \"$e\"; done",
   "done; printf '%s\\n' '" + SECTION + "'",
-  "ss -tunapH 2>/dev/null | head -n 3000"
+  "ss -tunapH 2>/dev/null | cap 5000 || bad ss"
 ].join("\n"))
+
+// Saves $1 as seen.json. The folder must be a real one of the user's own:
+// the script moves into it first and then checks that this is where it is,
+// so a link in its place, planted before or meanwhile, can't send the write
+// elsewhere. mktemp makes a new file (O_EXCL, mode 600) with a random name,
+// and the rename replaces a link at seen.json instead of following it.
+var SAVE = [
+  "d=\"${XDG_STATE_HOME:-$HOME/.local/state}/io.github.taatzone.foothold\"",
+  "mkdir -p -- \"$d\" && cd -P -- \"$d\" || exit 1",
+  "[ ! -L \"$d\" ] && [ . -ef \"$d\" ] && [ -O . ] || exit 1",
+  "t=$(mktemp ./.seen.json.XXXXXXXX) || exit 1",
+  "if printf '%s\\n' \"$1\" > \"$t\" && mv -f -T -- \"$t\" ./seen.json; then exit 0; fi",
+  "rm -f -- \"$t\"; exit 1"
+].join("\n")
 
 // ---- Small helpers
 
@@ -193,25 +250,32 @@ function tilde(p) { return str(p).replace(/^\/home\/[^\/]+\//, "~/") }
 
 // ---- Parsing the scan
 
-function emptyScan() { return { files: {}, order: [], hashes: {}, content: {}, lines: [], weird: [] } }
+function emptyScan() { return { files: {}, order: [], hashes: {}, content: {}, lines: [], weird: [], incomplete: false, missed: [] } }
+
+// Something couldn't be read whole: remember that, and what it was.
+function miss(o, what) {
+  o.incomplete = true
+  var w = clean(what, 200)
+  if (w !== "" && o.missed.length < 20 && o.missed.indexOf(w) < 0) o.missed.push(w)
+}
 
 function parseScan(text) {
   var scan = emptyScan()
   var raw = str(text)
-  if (raw.length > MAX_INPUT) raw = raw.slice(0, MAX_INPUT)
+  if (raw.length > MAX_INPUT) { raw = raw.slice(0, MAX_INPUT); miss(scan, "") }
   var rows = raw.split("\n")
   var pending = []
   var current = null
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i]
-    if (row.length > MAX_LINE + 64) continue
+    if (row.length > MAX_LINE + 64) { miss(scan, ""); continue }
     var tag = row.slice(0, 2)
     if (tag === "F\t") {
       var f = row.split("\t")
       if (f.length < 7) continue
       var path = f[5]
       if (!validPath(path) || scan.files[path]) continue
-      if (scan.order.length >= MAX_ENTRIES) continue
+      if (scan.order.length >= MAX_ENTRIES) { miss(scan, dirname(path)); continue }
       var mtime = Number(f[4])
       scan.files[path] = {
         kind: f[1], type: f[2] === "l" ? "l" : "f", size: Number(f[3]) || 0,
@@ -226,13 +290,18 @@ function parseScan(text) {
       pending.push(row.slice(2))
     } else if (tag === "X\t") {
       var x = row.split("\t")
-      if (x.length >= 3 && scan.weird.length < 20) scan.weird.push({ kind: x[1], dir: clean(x.slice(2).join(" "), 200) })
+      if (x.length < 3) continue
+      if (scan.weird.length < 20) scan.weird.push({ kind: x[1], dir: clean(x.slice(2).join(" "), 200) })
+      else miss(scan, x.slice(2).join(" "))
+    } else if (tag === "!\t") {
+      miss(scan, row.slice(2))
     } else if (tag === "P\t") {
       var p = row.split("\t")
       current = p.length >= 3 && (p[2] === "crontab" || validPath(p[2])) ? { kind: p[1], path: p[2] } : null
     } else if (tag === "L\t" && current) {
       var l = /^L\t(\d{1,7}):(.*)$/.exec(row)
-      if (l && scan.lines.length < 20000) scan.lines.push({ kind: current.kind, path: current.path, n: Number(l[1]), text: l[2] })
+      if (l && scan.lines.length >= 20000) miss(scan, current.path)
+      else if (l) scan.lines.push({ kind: current.kind, path: current.path, n: Number(l[1]), text: l[2] })
     }
   }
   // grep -H prints path:line:text, and a path may hold a colon itself, so
@@ -246,7 +315,8 @@ function parseScan(text) {
         var rest = /^(\d{1,7}):(.*)$/.exec(s.slice(at + 1))
         if (rest) {
           var list = scan.content[cand] || (scan.content[cand] = [])
-          if (list.length < 200) list.push({ n: Number(rest[1]), text: rest[2] })
+          if (list.length < 2000) list.push({ n: Number(rest[1]), text: rest[2] })
+          else miss(scan, cand)
         }
         break
       }
@@ -446,7 +516,12 @@ function commandsOf(file, lines) {
 function inspectArgs(scan) {
   var set = {}
   var out = []
-  function add(p) { if (validPath(p) && p !== "/dev/null" && !set[p] && out.length < MAX_PATHS) { set[p] = true; out.push(p) } }
+  function add(p) {
+    if (!validPath(p) || p === "/dev/null" || set[p]) return
+    if (out.length >= MAX_PATHS) { miss(scan, p); return }
+    set[p] = true
+    out.push(p)
+  }
   for (var i = 0; i < scan.order.length; i++) {
     var file = scan.files[scan.order[i]]
     var r = role(file)
@@ -658,12 +733,16 @@ function sort(list) {
 
 // The units to look at: those about to be shown, and those whose program
 // isn't from a package (they turn red if they also talk to the network).
+function runtimeKey(e) {
+  if (!e.unit || (e.kind !== "unit" && e.kind !== "quadlet" && e.kind !== "enable")) return ""
+  return (e.user ? "u:" : "s:") + e.unit
+}
+
 function runtimeArgs(entries) {
   var out = []
   for (var i = 0; i < entries.length && out.length < 60; i++) {
-    var e = entries[i]
-    if (!e.unit || (e.kind !== "unit" && e.kind !== "quadlet" && e.kind !== "enable")) continue
-    var a = (e.user ? "u:" : "s:") + e.unit
+    var a = runtimeKey(entries[i])
+    if (a === "") continue
     if (out.indexOf(a) < 0) out.push(a)
   }
   return out
@@ -679,9 +758,9 @@ function hostOf(addr) {
 }
 
 function parseRuntime(text) {
-  var out = { units: {}, sockets: [] }
+  var out = { units: {}, sockets: [], incomplete: false, missed: [] }
   var raw = str(text)
-  if (raw.length > MAX_INPUT) return out
+  if (raw.length > MAX_INPUT) { miss(out, ""); return out }
   var parts = raw.split("\n" + SECTION + "\n")
   var rows = parts[0].split("\n")
   var exe = {}
@@ -690,14 +769,17 @@ function parseRuntime(text) {
     var f = rows[i].split("\t")
     if (f[0] === "U" && f.length >= 4) {
       var pids = f[3].trim() === "" ? [] : f[3].trim().split(/\s+/).filter(function(p) { return /^\d{1,9}$/.test(p) })
-      last = { state: clean(f[2], 20), pids: pids.slice(0, 40), exes: [] }
+      last = { state: clean(f[2], 20), pids: pids.slice(0, MAX_PIDS), exes: [] }
       out.units[f[1]] = last
     } else if (f[0] === "E" && f.length >= 3 && last) {
       last.exes.push({ pid: f[1], exe: clean(f.slice(2).join(" "), 200) })
+    } else if (f[0] === "!") {
+      miss(out, f.slice(1).join(" "))
     }
   }
   var lines = (parts[1] || "").split("\n")
   for (var j = 0; j < lines.length; j++) {
+    if (lines[j].slice(0, 2) === "!\t") { miss(out, lines[j].slice(2)); continue }
     var w = lines[j].trim().split(/\s+/)
     if (w.length < 6) continue
     var users = w.slice(6).join(" ")
@@ -708,6 +790,15 @@ function parseRuntime(text) {
     out.sockets.push({ proto: w[0], state: w[1], local: w[4], peer: w[5], pids: ids })
   }
   return out
+}
+
+// Notes the services the runtime step gave no answer for.
+function checkRuntime(entries, runtime) {
+  for (var i = 0; i < entries.length; i++) {
+    var a = runtimeKey(entries[i])
+    if (a !== "" && !runtime.units[a]) miss(runtime, entries[i].unit)
+  }
+  return runtime
 }
 
 // What each unit is doing: running, connected to, listening on.

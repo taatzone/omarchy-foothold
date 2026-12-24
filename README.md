@@ -84,7 +84,9 @@ Copy uses `wl-copy`. The one file it writes is `~/.local/state/io.github.taatzon
 
 Each command's whole output is cut in the shell before the plugin reads it: every line to about 4 KB and the total to 4 MB (1), 8 MB (2) and 1 MB (3). On the machine it was written on they produce about 0.4 MB, 0.3 MB and a few KB.
 
-If pacman can't be asked, it says so and judges nothing, rather than calling every file unowned.
+If a file or folder can't be read, a command inside a check fails, or there's more output than a limit allows, the card says the check isn't complete and names what it couldn't read. What it did find still shows. If pacman can't be asked, it says the check failed and judges nothing new, rather than calling every file unowned. Either way it tries again after a minute, and if that fails too, the icon shows in the bar.
+
+It saves `seen.json` only into a real folder that belongs to you. If `io.github.taatzone.foothold` in your state folder is a link, nothing is saved.
 
 ## What it can't do
 

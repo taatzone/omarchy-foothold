@@ -29,8 +29,14 @@ BarWidget {
   readonly property string iconLook: "\u{F0ECD}"
   readonly property var formatLocale: Qt.locale(Commons.I18n.formatLocale)
 
-  // "loading" until the first check, then "ready" or "error".
+  // "loading" until the first check, then "ready", "incomplete" (something
+  // couldn't be read whole: what was found still shows, and the card says so)
+  // or "error" (nothing could be judged: the last check's entries stay).
   property string status: "loading"
+  property var missed: []
+  property int failures: 0
+  // Said in the bar once a second check in a row has failed.
+  readonly property bool troubled: (status === "incomplete" || status === "error") && failures > 1
   property var scan: null
   property var judged: []
   property var seen: ({ ok: {} })
@@ -39,11 +45,11 @@ BarWidget {
   property string expandedKey: ""
   property string copiedText: ""
 
-  readonly property var shown: status === "ready" ? Model.pending(judged, seen) : []
+  readonly property var shown: status !== "loading" ? Model.pending(judged, seen) : []
   readonly property int redCount: shown.filter(function(e) { return e.level === 2 }).length
   readonly property var yellow: shown.filter(function(e) { return e.level === 1 })
 
-  visible: shown.length > 0 || popupOpen
+  visible: shown.length > 0 || popupOpen || troubled
   implicitWidth: visible ? button.implicitWidth : 0
   implicitHeight: button.implicitHeight
 
@@ -110,7 +116,9 @@ BarWidget {
   // Each step goes on only once its command has both exited and closed its
   // output, and only if it exited cleanly with its whole output (ending in
   // Model.END): a timeout, a failed command or output cut at the cap is an
-  // error, never a partial list reported as ready.
+  // error, never a partial list reported as ready. What fails inside the
+  // scan or runtime script comes back as "!" rows and makes the check
+  // "incomplete"; inside the inspect script it fails the step.
   property var stepOut: null
   property var stepCode: null
   property string step: ""
@@ -123,6 +131,13 @@ BarWidget {
     proc.running = true
   }
 
+  function finish(status, missed) {
+    root.missed = missed
+    root.failures = status === "ready" ? 0 : root.failures + 1
+    root.status = status
+    if (root.failures === 1) retryTimer.restart()
+  }
+
   function stepPart(name, out, code) {
     if (name !== root.step) return
     if (out !== null) root.stepOut = out
@@ -130,9 +145,15 @@ BarWidget {
     if (root.stepOut === null || root.stepCode === null) return
     var text = Model.complete(root.stepCode, root.stepOut)
     root.step = ""
-    if (text === null) {
+    if (text === null && name === "runtime") {
+      // The files are judged already; only what's running is missing.
+      root.judged = root.pendingEntries
       root.pendingEntries = []
-      root.status = "error"
+      finish("incomplete", root.scan.missed)
+      return
+    }
+    if (text === null) {
+      finish("error", [])
       return
     }
     if (name === "scan") scanDone(text)
@@ -151,7 +172,7 @@ BarWidget {
   function scanDone(text) {
     root.scan = Model.parseScan(text)
     startStep("inspect", inspectProcess,
-      ["timeout", "-k", "1", "30", "sh", "-c", Model.INSPECT, "sh"].concat(Model.inspectArgs(root.scan)))
+      ["timeout", "-k", "1", "30", "bash", "-c", Model.INSPECT, "bash"].concat(Model.inspectArgs(root.scan)))
   }
 
   // 2. Which package each came from, and what the package said it held.
@@ -165,18 +186,18 @@ BarWidget {
   function inspectDone(text) {
     var entries = Model.build(root.scan, Model.parseInspect(text))
     if (entries === null) {
-      root.status = "error"
+      finish("error", [])
       return
     }
     var units = Model.runtimeArgs(entries)
     if (units.length === 0) {
       root.judged = entries
-      root.status = "ready"
+      finish(root.scan.incomplete ? "incomplete" : "ready", root.scan.missed)
       return
     }
     root.pendingEntries = entries
     startStep("runtime", runtimeProcess,
-      ["timeout", "-k", "1", "15", "sh", "-c", Model.RUNTIME, "sh"].concat(units))
+      ["timeout", "-k", "1", "15", "bash", "-c", Model.RUNTIME, "bash"].concat(units))
   }
   property var pendingEntries: []
 
@@ -189,15 +210,16 @@ BarWidget {
   }
 
   function runtimeDone(text) {
-    root.judged = Model.applyRuntime(root.pendingEntries, Model.parseRuntime(text))
+    var runtime = Model.checkRuntime(root.pendingEntries, Model.parseRuntime(text))
+    root.judged = Model.applyRuntime(root.pendingEntries, runtime)
     root.pendingEntries = []
-    root.status = "ready"
+    finish(root.scan.incomplete || runtime.incomplete ? "incomplete" : "ready", root.scan.missed.concat(runtime.missed))
   }
 
   function refresh() {
     root.readSeen()
     if (root.step !== "" || scanProcess.running || inspectProcess.running || runtimeProcess.running) return
-    startStep("scan", scanProcess, ["timeout", "-k", "1", "30", "sh", "-c", Model.SCAN, "sh", "", ""])
+    startStep("scan", scanProcess, ["timeout", "-k", "1", "30", "bash", "-c", Model.SCAN, "bash", "", ""])
   }
 
   Timer {
@@ -206,6 +228,9 @@ BarWidget {
     running: true
     onTriggered: root.refresh()
   }
+
+  // One early second try, for what was only busy or changing.
+  Timer { id: retryTimer; interval: 60000; onTriggered: root.refresh() }
 
   Component.onCompleted: refresh()
   onPopupOpenChanged: if (popupOpen) refresh()
@@ -223,13 +248,7 @@ BarWidget {
     root.seen = next
     // The JSON comes from Model.seenJson: checked keys and hex hashes only.
     // It is passed as an argument, never spliced into the script.
-    saveProcess.command = ["timeout", "-k", "1", "8", "sh", "-c",
-      "d=\"${XDG_STATE_HOME:-$HOME/.local/state}/io.github.taatzone.foothold\"; " +
-      // mktemp makes a new file (O_EXCL, mode 600) with a random name, so a
-      // link planted at a known temporary path can't redirect the write.
-      "mkdir -p -- \"$d\" && t=$(mktemp -- \"$d/.seen.json.XXXXXXXX\") || exit 1; " +
-      "if printf '%s\\n' \"$1\" > \"$t\" && mv -f -T -- \"$t\" \"$d/seen.json\"; then exit 0; fi; rm -f -- \"$t\"; exit 1",
-      "sh", Model.seenJson(next)]
+    saveProcess.command = ["timeout", "-k", "1", "8", "bash", "-c", Model.SAVE, "bash", Model.seenJson(next)]
     saveProcess.running = true
     if (root.shown.length === 0) root.popupOpen = false
   }
@@ -252,7 +271,8 @@ BarWidget {
     bar: root.bar
     active: root.redCount > 0
     text: (root.redCount > 0 ? root.iconRed : root.iconLook) + (root.shown.length > 0 ? " " + Commons.I18n.formatNumber(root.shown.length) : "")
-    tooltipText: root.redCount > 0 ? strings.t("tooltip.red") : root.shown.length > 0 ? strings.t("tooltip") : strings.t("title")
+    tooltipText: root.redCount > 0 ? strings.t("tooltip.red") : root.shown.length > 0 ? strings.t("tooltip")
+      : root.troubled ? strings.t("tooltip.trouble") : strings.t("title")
     onPressed: function(mouseButton) { root.popupOpen = !root.popupOpen }
   }
 
@@ -342,13 +362,28 @@ BarWidget {
         Label {
           width: parent.width
           color: root.status === "error" || root.redCount > 0 ? Commons.Color.urgent
-            : root.shown.length > 0 ? Commons.Color.warning
+            : root.shown.length > 0 || root.status === "incomplete" ? Commons.Color.warning
             : root.status === "ready" ? Commons.Color.accent : Commons.Color.muted
           text: root.status === "loading" ? strings.t("loading")
             : root.status === "error" ? strings.t("error")
             : root.redCount > 0 ? strings.tn("summary.red", root.redCount).arg(Commons.I18n.formatNumber(root.redCount))
             : root.shown.length > 0 ? strings.tn("summary.yellow", root.shown.length).arg(Commons.I18n.formatNumber(root.shown.length))
+            : root.status === "incomplete" ? strings.t("incomplete")
             : strings.t("quiet")
+        }
+
+        Label {
+          visible: root.status === "incomplete" && root.shown.length > 0
+          width: parent.width
+          color: Commons.Color.warning
+          text: strings.t("incomplete")
+        }
+
+        Caption {
+          visible: root.status === "incomplete" && root.missed.length > 0
+          width: parent.width
+          wrapMode: Text.WrapAnywhere
+          text: strings.t("incomplete.missed").arg(root.missed.slice(0, 5).map(Model.tilde).join(", ") + (root.missed.length > 5 ? ", …" : ""))
         }
 
         Repeater {
