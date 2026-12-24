@@ -76,7 +76,7 @@ omarchy-shell io.github.taatzone.foothold check
 
 Nothing leaves your machine and nothing needs root. It checks when the shell starts, every 10 minutes, and when the card opens. On the machine it was written on, a check takes about two seconds of CPU. The commands are fixed and are in [Model.js](Model.js) (`SCAN`, `INSPECT`, `RUNTIME`). Paths and service names are passed to them as arguments, never spliced into a script:
 
-1. `find`, `sha256sum` and `grep` over the folders above, plus `crontab -l`, under `timeout 30`. Files over 1 MB aren't read.
+1. `find` over the folders above, a short `perl` script (`READER`) that takes the checksum of each file and picks out the lines that run something, and `crontab -l`, under `timeout 30`. It reads at most 1 MB of a unit, hook, rule or autostart file, 16 MB of a systemd generator (those are programs) and 256 KB of a shell, Hyprland, cron or SSH file. The limit applies to the file that was opened, so it holds for links too.
 2. `pacman -Qo` for those files and the programs they run, `pacman -Qmq` (packages not from the official repos), `systemctl is-active sshd.service sshd.socket`, and the checksums in `/var/lib/pacman/local/*/mtree` of the packages that own them, under `timeout 30`.
 3. Only for the services it's about to show: `systemctl show` (state and cgroup), the processes in that cgroup, `readlink /proc/<pid>/exe`, and `ss -tunap`, under `timeout 15`.
 
@@ -84,7 +84,7 @@ Copy uses `wl-copy`. The one file it writes is `~/.local/state/io.github.taatzon
 
 Each command's whole output is cut in the shell before the plugin reads it: every line to about 4 KB and the total to 4 MB (1), 8 MB (2) and 1 MB (3). On the machine it was written on they produce about 0.4 MB, 0.3 MB and a few KB.
 
-If a file or folder can't be read, a command inside a check fails, or there's more output than a limit allows, the card says the check isn't complete and names what it couldn't read. What it did find still shows. If pacman can't be asked, it says the check failed and judges nothing new, rather than calling every file unowned. Either way it tries again after a minute, and if that fails too, the icon shows in the bar.
+If a file or folder can't be read, a file is over its limit, a command inside a check fails, or there's more output than a limit allows, the card says the check isn't complete and names what it couldn't read. What it did find still shows. If pacman can't be asked, it says the check failed and judges nothing new, rather than calling every file unowned. Either way it tries again after a minute, and if that fails too, the icon shows in the bar.
 
 It saves `seen.json` only into a real folder that belongs to you. If `io.github.taatzone.foothold` in your state folder is a link, nothing is saved.
 

@@ -490,14 +490,14 @@ test("scan: a command that fails inside it makes the check incomplete, and the r
   w("home/.bashrc", "/dev/shm/.k &\n")
   const scan = (env) => M.parseScan(runScript(M.SCAN, [path.join(root, "home"), root], env))
   assert.strictEqual(scan().incomplete, false)
-  for (const c of ["find", "sha256sum", "grep", "sort", "xargs", "sed", "awk", "head", "tr", "stat"]) {
+  for (const c of ["find", "perl", "sort", "awk", "head"]) {
     // each does its work, then fails
     const real = cp.execFileSync("bash", ["-c", "type -P " + c]).toString().trim()
     if (c === "head") continue // also the outer cut: the whole step fails, tested below
     const s = scan(stubs(root, { [c]: real + ' "$@"; exit 3' }))
     assert.strictEqual(s.incomplete, true, c)
     assert.ok(s.missed.length > 0, c)
-    if (c !== "find" && c !== "stat") continue
+    if (c !== "find" && c !== "perl") continue
     assert.ok(s.files[unit] && s.lines.length === 1, c + ": what was found is kept")
   }
   const head = cp.execFileSync("bash", ["-c", "type -P head"]).toString().trim()
@@ -526,6 +526,60 @@ test("scan: output over a limit makes the check incomplete", () => inTemp((root,
   for (let i = 0; i < 3001; i++) w("etc/udev/rules.d/" + i + ".rules", "")
   assert.deepStrictEqual(scan().missed, [path.join(root, "etc/udev/rules.d")], "too many files")
 }))
+
+test("scan: the read limit holds for the file that is opened, whatever leads to it", () => inTemp((root, w) => {
+  const scan = () => M.parseScan(runScript(M.SCAN, [path.join(root, "home"), root]))
+  const run = "[Service]\nExecStart=/tmp/a\n"
+  const at = (n) => run + "#".repeat(n - run.length)
+  const link = path.join(root, "etc/systemd/system/a.service")
+  fs.mkdirSync(path.dirname(link), { recursive: true })
+  const to = (target) => { fs.rmSync(link, { force: true }); fs.symlinkSync(target, link); return scan() }
+
+  let s = to(w("elsewhere/exact", at(1048576)))
+  assert.deepStrictEqual([s.missed, s.content[link].length, !!s.hashes[link]], [[], 1, true], "exactly at the limit")
+  s = to(w("elsewhere/over", at(1048577)))
+  assert.deepStrictEqual([s.missed, s.content[link], s.hashes[link]], [[link], undefined, undefined], "a link to a file over it: not hashed, not searched, and said so")
+  assert.ok(s.files[link], "still listed")
+  // Files in /proc say they are empty, so only counting what is read helps.
+  if (fs.readFileSync("/proc/kallsyms").length > 1048576) assert.deepStrictEqual(to("/proc/kallsyms").missed, [link], "a size that lies")
+  assert.deepStrictEqual(to("/dev/zero").missed, [link], "an endless device")
+  cp.execFileSync("mkfifo", [path.join(root, "pipe")])
+  assert.deepStrictEqual(to(path.join(root, "pipe")).missed, [link], "a pipe doesn't hang it")
+  assert.deepStrictEqual(to(root).missed, [link], "a folder")
+  assert.deepStrictEqual(to("a.service").missed, [link], "a link to itself")
+  assert.deepStrictEqual(to("/dev/null").missed, [], "switched off: nothing to read")
+  assert.deepStrictEqual(to("/no/such/file").missed, [], "a link to nothing: nothing to read")
+  fs.rmSync(link)
+
+  const rc = path.join(root, "home/.bashrc")
+  fs.mkdirSync(path.dirname(rc), { recursive: true })
+  fs.symlinkSync(w("elsewhere/rc", "/dev/shm/.k &\n" + ("#".repeat(1000) + "\n").repeat(300)), rc)
+  s = scan()
+  assert.deepStrictEqual([s.missed, s.lines[0].text], [[rc], "/dev/shm/.k &"], "a shell file: the part that was read still counts")
+  fs.rmSync(rc)
+
+  const gen = w("etc/systemd/system-generators/g", "\x7fELF" + "x".repeat(2000000))
+  s = scan()
+  assert.deepStrictEqual([s.missed, !!s.hashes[gen]], [[], true], "a generator may be bigger")
+  fs.truncateSync(gen, 16777217)
+  s = scan()
+  assert.deepStrictEqual([s.missed, s.hashes[gen]], [[gen], undefined], "but has a limit too")
+}))
+
+test("scan: a NUL byte doesn't hide a unit's commands, and the checksum is of the whole file", () => inTemp((root, w) => {
+  const text = "[Service]\n#\0\nExecStart=/tmp/a\n"
+  const unit = w("etc/systemd/system/a.service", text)
+  const s = M.parseScan(runScript(M.SCAN, [path.join(root, "home"), root]))
+  assert.deepStrictEqual(s.content[unit], [{ n: 3, text: "ExecStart=/tmp/a" }])
+  assert.strictEqual(s.hashes[unit], require("crypto").createHash("sha256").update(text).digest("hex"))
+}))
+
+test("a listed file with no word on whether it was read makes the check incomplete", () => {
+  const p = "/etc/systemd/system/a.service"
+  assert.deepStrictEqual(M.parseScan(F("unit-s", p)).missed, [p])
+  assert.deepStrictEqual(M.parseScan(F("unit-s", p) + "\n" + H(p)).missed, [])
+  assert.deepStrictEqual(M.parseScan(F("unit-s", p, { link: "/dev/null" }) + "\nN\t" + p).missed, [])
+})
 
 test("scan: files and folders that can't be read make the check incomplete", () => inTemp((root, w) => {
   if (process.getuid() === 0) return

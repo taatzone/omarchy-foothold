@@ -27,6 +27,11 @@ var MAX_INSPECT = 8000000     // pacman -Qo comes first and is capped at 4 MB on
 var MAX_RUNTIME = 1000000
 var MAX_ENTRIES = 4000
 var MAX_PATHS = 6000        // paths asked about in one pacman call
+// Bytes read from one file. A file with more is never judged on a part of
+// it without saying so. Generators are programs, so they get more room.
+var MAX_FILE = 1048576
+var MAX_GENERATOR = 16777216
+var MAX_LINES_FILE = 262144   // the files read line by line
 var MAX_SEEN = 200
 var MAX_TEXT = 300          // characters of a command line shown
 var SECTION = "--8<--"
@@ -68,25 +73,75 @@ function complete(exitCode, text) {
   return t.slice(0, t.length - END.length)
 }
 
+// Reads files for the scan, in perl (which Omarchy depends on). Each is
+// opened once, following links, and what was opened is what gets checked:
+// it must be a regular file, and at most the limit plus one byte is read
+// from it, so neither a link nor a file that grows can get past the limit.
+// The checksum and the lines come from those same bytes. NUL bytes are
+// dropped before looking for lines, so one planted in a file doesn't hide
+// it. A file that is skipped always gets a row that says so.
+//   all LIMIT PATTERN    paths from stdin, NUL-separated. For each, one of:
+//                          H  its sha256, then its matching lines as C rows
+//                          N  there is nothing to read: a link to nothing,
+//                             or to /dev/null (switched off)
+//                          !  it couldn't be read, or is over the limit
+//   lines LIMIT PATTERN FILE    its matching lines as L rows; fails if it
+//                          couldn't be read, or is over the limit
+var READER = [
+  "use strict; use Fcntl; use Errno; use Digest::SHA;",
+  "my ($mode, $max, $re, $one) = @ARGV; $re = qr/$re/;",
+  "binmode STDIN; binmode STDOUT;",
+  "sub slurp { my $f = shift;",
+  "  if (!stat $f) { return (($!{ENOENT} || $!{ENOTDIR}) && -l $f) ? \"none\" : \"bad\" }",
+  "  if (-c _) { my $d = (stat _)[6]; my $n = (stat \"/dev/null\")[6]; return $d == $n ? \"none\" : \"bad\" }",
+  "  return \"bad\" unless -f _;",
+  "  sysopen(my $h, $f, O_RDONLY | O_NONBLOCK | O_NOCTTY) or return \"bad\";",
+  "  return \"bad\" unless stat($h) && -f _;",
+  "  my $b = \"\";",
+  "  while (length($b) <= $max) {",
+  "    my $n = sysread($h, $b, $max + 1 - length($b), length($b));",
+  "    return \"bad\" unless defined $n;",
+  "    last if $n == 0;",
+  "  }",
+  "  return length($b) > $max ? (\"over\", substr($b, 0, $max)) : (\"ok\", $b);",
+  "}",
+  "sub show { my ($b, $lead) = @_; $b =~ tr/\\000//d; my $i = 0;",
+  "  for my $l (split /\\n/, $b) { $i++; print $lead, $i, \":\", $l, \"\\n\" if $l =~ $re }",
+  "}",
+  "if ($mode eq \"lines\") {",
+  "  my ($s, $b) = slurp($one);",
+  "  show($b, \"L\\t\") if defined $b;",
+  "  close(STDOUT) or exit 1; exit($s eq \"ok\" ? 0 : 1);",
+  "}",
+  "$/ = \"\\0\";",
+  "while (my $f = <STDIN>) { chomp $f;",
+  "  my ($s, $b) = slurp($f);",
+  "  if ($s eq \"none\") { print \"N\\t$f\\n\"; next }",
+  "  if ($s ne \"ok\") { print \"!\\t$f\\n\"; next }",
+  "  print \"H\\t\", Digest::SHA::sha256_hex($b), \"  $f\\n\";",
+  // A compiled generator is a program: its checksum is its check.
+  "  show($b, \"C\\t$f:\") unless $b =~ /^\\x7fELF/;",
+  "}",
+  "close(STDOUT) or exit 1;"
+].join("\n")
+
 // Lists every place, with a type, size, time and link target for each
 // file, a sha256 of each, the lines in them that run something, and the
 // lines of the files that are read line by line. $1 is the home folder and
 // $2 a root prefix, both empty when run for real (the tests use a fake
 // tree). A name with a control character can't be listed safely, so only
 // its folder is reported. Files that can't be read, or are too big to, are
-// still listed, and get a "!" row too (except a big generator: those are
-// programs, not text).
+// still listed, and get a "!" row too.
 var SCAN = capped(MAX_SCAN, [
   "H=${1:-$HOME}; R=$2",
+  "READER='" + READER + "'",
   "P='^[[:space:]]*(Exec[A-Za-z]*|Description|Name|Hidden|X-GNOME-Autostart-enabled|Image|PodmanArgs|Environment|Unit)[[:space:]]*=|RUN[+:]?=|PROGRAM=|IMPORT\\{program\\}|LD_PRELOAD'",
   "pick() { find \"$d\" -mindepth 1 -maxdepth 2 ! -name '*[[:cntrl:]]*' ! -lname '*[[:cntrl:]]*' \\( \"${N[@]}\" \\) \\( -type f -o -type l \\) \"$@\" 2>/dev/null; }",
   "files() { k=$1; d=$2; shift 2; N=(\"$@\"); [ -d \"$d\" ] || return 0",
   "  find \"$d\" -mindepth 1 -maxdepth 2 \\( -name '*[[:cntrl:]]*' -o -lname '*[[:cntrl:]]*' \\) -printf \"X\\t$k\\t%h\\n\" 2>/dev/null | sort -u | cap 20 || bad \"$d\"",
   "  pick -printf \"F\\t$k\\t%y\\t%s\\t%T@\\t%p\\t%l\\n\" | cap 3000 || bad \"$d\"",
-  "  pick -xtype f ! -readable -printf '!\\t%p\\n' | cap 20 || bad \"$d\"",
-  "  [ \"$k\" = generator ] || pick -type f -size +1023k -printf '!\\t%p\\n' | cap 20 || bad \"$d\"",
-  "  pick -xtype f -readable -print0 | xargs -0 -r sha256sum -- 2>/dev/null | cap 3000 | sed 's/^/H\\t/' || bad \"$d\"",
-  "  pick -xtype f -readable -size -1024k -print0 | xargs -0 -r bash -c 'grep -H -n -I -E -e \"$0\" -- \"$@\"; [ $? -le 1 ]' \"$P\" 2>/dev/null | cap 20000 | sed 's/^/C\\t/' || bad \"$d\"",
+  "  m=" + MAX_FILE + "; [ \"$k\" != generator ] || m=" + MAX_GENERATOR,
+  "  pick -print0 | perl -e \"$READER\" all \"$m\" \"$P\" | cap 30000 || bad \"$d\"",
   "}",
   "for d in \"$R/etc/systemd/system\" \"$R/usr/lib/systemd/system\" \"$R/usr/local/lib/systemd/system\"; do files unit-s \"$d\" -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf'; done",
   "for d in \"$R/etc/systemd/user\" \"$R/usr/lib/systemd/user\" \"$R/usr/local/lib/systemd/user\" \"$H/.config/systemd/user\" \"$H/.local/share/systemd/user\"; do files unit-u \"$d\" -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf'; done",
@@ -97,8 +152,7 @@ var SCAN = capped(MAX_SCAN, [
   "for d in \"$R/etc/udev/rules.d\" \"$R/usr/lib/udev/rules.d\"; do files udev \"$d\" -name '*.rules'; done",
   "for d in \"$R/etc/systemd/system-generators\" \"$R/usr/lib/systemd/system-generators\" \"$R/usr/local/lib/systemd/system-generators\" \"$R/etc/systemd/user-generators\" \"$R/usr/lib/systemd/user-generators\"; do files generator \"$d\" -name '*'; done",
   "files profile \"$R/etc/profile.d\" -name '*.sh' -o -name '*.zsh' -o -name '*.fish'",,
-  // Files read line by line: a header for each, then its lines. NUL bytes
-  // are dropped, so one planted in a file doesn't make grep skip it.
+  // Files read line by line: a header for each, then its lines.
   "for d in \"$H/.config/fish/conf.d\" \"$H/.config/environment.d\" \"$H/.config/hypr\" \"$H/.config/hypr\"/*/ \"$H/.ssh\" \"$R/etc/cron.d\"; do",
   "  [ ! -d \"$d\" ] || { [ -r \"$d\" ] && [ -x \"$d\" ]; } || bad \"${d%/}\"",
   "done",
@@ -107,8 +161,7 @@ var SCAN = capped(MAX_SCAN, [
   "  case $f in *[[:cntrl:]]*) bad \"${f%/*}\"; continue;; esac",
   "  [ -r \"$f\" ] || { bad \"$f\"; continue; }",
   "  printf 'P\\t%s\\t%s\\n' \"$k\" \"$f\"",
-  "  n=$(stat -L -c %s -- \"$f\" 2>/dev/null) && [ \"$n\" -le 262144 ] || bad \"$f\"",
-  "  head -c 262144 -- \"$f\" 2>/dev/null | tr -d '\\000' | match -n -a -E -e \"$p\" | cap 2000 | sed 's/^/L\\t/' || bad \"$f\"",
+  "  perl -e \"$READER\" lines " + MAX_LINES_FILE + " \"$p\" \"$f\" | cap 2000 || bad \"$f\"",
   "done; }",
   "A='[^[:space:]]'",
   "lines rc \"$A\" \"$H/.bashrc\" \"$H/.bash_profile\" \"$H/.bash_login\" \"$H/.profile\" \"$H/.zshrc\" \"$H/.zprofile\" \"$H/.zshenv\" \"$H/.zlogin\" \"$H/.xprofile\" \"$H/.config/fish/config.fish\" \"$H\"/.config/fish/conf.d/*.fish \"$H\"/.config/environment.d/*.conf",
@@ -266,6 +319,7 @@ function parseScan(text) {
   var rows = raw.split("\n")
   var pending = []
   var current = null
+  var nothing = {}
   for (var i = 0; i < rows.length; i++) {
     var row = rows[i]
     if (row.length > MAX_LINE + 64) { miss(scan, ""); continue }
@@ -284,8 +338,10 @@ function parseScan(text) {
       }
       scan.order.push(path)
     } else if (tag === "H\t") {
-      var m = /^H\t\\?([0-9a-f]{64})  (.+)$/.exec(row)
+      var m = /^H\t([0-9a-f]{64})  (.+)$/.exec(row)
       if (m && validPath(m[2])) scan.hashes[m[2]] = m[1]
+    } else if (tag === "N\t") {
+      nothing[row.slice(2)] = true
     } else if (tag === "C\t") {
       pending.push(row.slice(2))
     } else if (tag === "X\t") {
@@ -304,7 +360,13 @@ function parseScan(text) {
       else if (l) scan.lines.push({ kind: current.kind, path: current.path, n: Number(l[1]), text: l[2] })
     }
   }
-  // grep -H prints path:line:text, and a path may hold a colon itself, so
+  // Every file listed must have been read, or have nothing to read. This
+  // holds whatever the reason it wasn't: no row is itself a skipped check.
+  for (var c = 0; c < scan.order.length; c++) {
+    var q = scan.order[c]
+    if (!scan.hashes[q] && !nothing[q]) miss(scan, q)
+  }
+  // A C row is path:line:text, and a path may hold a colon itself, so
   // each line is matched against the paths that were listed.
   for (var j = 0; j < pending.length; j++) {
     var s = pending[j]
